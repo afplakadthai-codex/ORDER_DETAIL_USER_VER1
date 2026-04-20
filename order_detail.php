@@ -508,15 +508,12 @@ if (!function_exists('bv_member_order_detail_request_mode')) {
         $paymentStatus = strtolower(trim((string) (($order['payment_status'] ?? '') ?: ($order['payment_state'] ?? ''))));
         $isPaidState = bv_member_order_detail_is_paid_state($order);
 
-        if (in_array($status, ['cancelled', 'completed', 'shipped', 'refunded'], true)) {
+        if (in_array($status, ['cancelled', 'refunded'], true)) {
             return 'none';
         }
 
         if ($isPaidState) {
-            if (in_array($status, ['paid', 'paid-awaiting-verify', 'processing', 'confirmed', 'packing'], true)) {
-                return 'refund';
-            }
-            return 'none';
+            return 'refund';
         }
 
         if (function_exists('bv_order_cancel_is_allowed')) {
@@ -534,11 +531,20 @@ if (!function_exists('bv_member_order_detail_request_mode')) {
             }
         }
 
-        if (in_array($status, ['pending', 'pending_payment', 'reserved'], true) || in_array($paymentStatus, ['', 'pending', 'unpaid', 'failed'], true)) {
+        if (in_array($status, ['pending', 'pending_payment', 'reserved', 'unpaid'], true) || in_array($paymentStatus, ['', 'pending', 'unpaid', 'failed'], true)) {
             return 'cancel';
         }
 
         return 'none';
+    }
+}
+
+if (!function_exists('bv_member_order_detail_is_terminal_order_state')) {
+    function bv_member_order_detail_is_terminal_order_state(array $order): bool
+    {
+        $status = strtolower(trim((string) ($order['status'] ?? '')));
+        $paymentStatus = strtolower(trim((string) (($order['payment_status'] ?? '') ?: ($order['payment_state'] ?? ''))));
+        return in_array($status, ['cancelled', 'refunded'], true) || in_array($paymentStatus, ['refunded'], true);
     }
 }
 
@@ -575,6 +581,97 @@ if (!function_exists('bv_member_order_detail_existing_request_type')) {
         }
 
         return bv_member_order_detail_is_paid_state($order) ? 'refund' : 'cancel';
+    }
+}
+
+if (!function_exists('bv_member_order_detail_existing_request_meta')) {
+    function bv_member_order_detail_existing_request_meta(array $order, ?array $cancelRequest): array
+    {
+        if (!is_array($cancelRequest) || empty($cancelRequest)) {
+            return [
+                'has_request' => false,
+                'can_retry' => false,
+                'request_type' => bv_member_order_detail_request_mode($order),
+                'label' => '',
+                'status' => '',
+            ];
+        }
+
+        $status = strtolower(trim((string) ($cancelRequest['status'] ?? 'requested')));
+        $refundStatus = strtolower(trim((string) ($cancelRequest['refund_status'] ?? '')));
+        $requestType = bv_member_order_detail_existing_request_type($order, $cancelRequest);
+
+        $closedStatuses = ['rejected', 'declined', 'cancelled', 'canceled', 'voided', 'failed'];
+        $activeStatuses = ['requested', 'pending', 'in_review', 'review', 'approved', 'processing'];
+        $doneStatuses = ['completed', 'refunded', 'success', 'done'];
+
+        $hasRequest = true;
+        $canRetry = in_array($status, $closedStatuses, true) || in_array($refundStatus, $closedStatuses, true);
+
+        $isDone = in_array($status, $doneStatuses, true) || in_array($refundStatus, $doneStatuses, true);
+        $isApproved = in_array($status, ['approved'], true) || in_array($refundStatus, ['approved'], true);
+        $isActive = in_array($status, $activeStatuses, true) || in_array($refundStatus, $activeStatuses, true);
+
+        if ($requestType === 'refund') {
+            if ($isDone) {
+                $label = 'Refunded';
+            } elseif ($isApproved) {
+                $label = 'Refund Approved';
+            } elseif ($isActive) {
+                $label = 'Refund Requested';
+            } else {
+                $label = 'Refund Requested';
+            }
+        } else {
+            if ($isDone || in_array($status, ['approved'], true)) {
+                $label = 'Cancelled';
+            } elseif ($isActive) {
+                $label = 'Cancel Requested';
+            } else {
+                $label = 'Cancel Requested';
+            }
+        }
+
+        return [
+            'has_request' => $hasRequest,
+            'can_retry' => $canRetry,
+            'request_type' => $requestType,
+            'label' => $label,
+            'status' => $status !== '' ? $status : ($refundStatus !== '' ? $refundStatus : 'requested'),
+        ];
+    }
+}
+
+if (!function_exists('bv_member_order_detail_debug_log')) {
+    function bv_member_order_detail_debug_log(array $ctx): void
+    {
+        $line = json_encode([
+            'at' => gmdate('c'),
+            'order_id' => (int) ($ctx['order_id'] ?? 0),
+            'user_id' => (int) ($ctx['user_id'] ?? 0),
+            'order_status' => (string) ($ctx['order_status'] ?? ''),
+            'payment_status' => (string) ($ctx['payment_status'] ?? ''),
+            'detected_request_mode' => (string) ($ctx['detected_request_mode'] ?? ''),
+            'existing_request_found' => !empty($ctx['existing_request_found']) ? 1 : 0,
+        ], JSON_UNESCAPED_SLASHES);
+
+        if (!is_string($line) || $line === '') {
+            return;
+        }
+
+        $targets = [
+            dirname(__DIR__, 2) . '/private_html/member_order_detail_debug.log',
+            dirname(__DIR__) . '/member_order_detail_debug.log',
+        ];
+
+        foreach ($targets as $file) {
+            $dir = dirname($file);
+            if (!is_dir($dir) || !is_writable($dir)) {
+                continue;
+            }
+            @file_put_contents($file, $line . PHP_EOL, FILE_APPEND | LOCK_EX);
+            return;
+        }
     }
 }
 
@@ -646,17 +743,20 @@ if (bv_member_order_detail_table_exists($pdo, 'order_items')) {
     $itemsStmt->execute([$orderId]);
     $orderItems = $itemsStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 }
-
 $cancelRequest = bv_member_order_detail_cancel_info($orderId);
 $requestMode = bv_member_order_detail_request_mode($order);
-$existingRequestType = bv_member_order_detail_existing_request_type($order, $cancelRequest);
-$canCancel = $requestMode === 'cancel' && empty($cancelRequest);
-$canRefund = $requestMode === 'refund' && empty($cancelRequest);
+$requestMeta = bv_member_order_detail_existing_request_meta($order, $cancelRequest);
+$existingRequestType = (string) ($requestMeta['request_type'] ?? bv_member_order_detail_existing_request_type($order, $cancelRequest));
+$terminalState = bv_member_order_detail_is_terminal_order_state($order);
+$hasExistingRequest = !empty($requestMeta['has_request']);
+$canRetryRequest = !$terminalState && !empty($requestMeta['can_retry']) && in_array($requestMode, ['cancel', 'refund'], true);
+$canCancel = $requestMode === 'cancel' && (!$hasExistingRequest || $canRetryRequest) && !$terminalState;
+$canRefund = $requestMode === 'refund' && (!$hasExistingRequest || $canRetryRequest) && !$terminalState;
 $canRequestAction = ($canCancel || $canRefund);
 $requestDisplayType = bv_member_order_detail_is_paid_state($order) ? 'refund' : 'cancel';
-$requestType = $canRefund ? 'refund' : $requestDisplayType;
+$requestType = $canRefund ? 'refund' : ($canCancel ? 'cancel' : $requestDisplayType);
 $requestTitle = $requestType === 'refund' ? 'Request Refund' : 'Request Cancel';
-$requestButtonLabel = $requestType === 'refund' ? 'Submit Refund Request' : 'Submit Cancel Request';
+$requestButtonLabel = $requestType === 'refund' ? 'Request Refund' : 'Request Cancel';
 $requestReasonLabel = $requestType === 'refund' ? 'Reason for refund' : 'Reason';
 $requestExplainPlaceholder = $requestType === 'refund'
     ? 'Please explain the reason for your refund request.'
@@ -672,6 +772,15 @@ $requestUnavailableTitle = $requestMode === 'refund'
 $requestUnavailableNote = $requestMode === 'refund'
     ? 'Refund requests are available only after payment and before the order progresses too far into fulfillment.'
     : 'Cancellation is only available in early order stages. Once processing or shipping begins, this option will no longer appear.';
+
+bv_member_order_detail_debug_log([
+    'order_id' => $orderId,
+    'user_id' => $currentUserId,
+    'order_status' => (string) ($order['status'] ?? ''),
+    'payment_status' => (string) (($order['payment_status'] ?? '') ?: ($order['payment_state'] ?? '')),
+    'detected_request_mode' => $requestMode,
+    'existing_request_found' => $hasExistingRequest ? 1 : 0,
+]);
 	
 $orderCode = bv_member_order_detail_order_code($order);
 $orderTotal = bv_member_order_detail_order_total($order);
@@ -679,6 +788,11 @@ $currency = strtoupper(trim((string) ($order['currency'] ?? 'USD')));
 $status = strtolower(trim((string) ($order['status'] ?? '')));
 $paymentStatus = strtolower(trim((string) (($order['payment_status'] ?? '') ?: ($order['payment_state'] ?? ''))));
 $orderSource = strtolower(trim((string) ($order['order_source'] ?? 'shop')));
+
+if ($terminalState) {
+    $requestUnavailableTitle = $status === 'refunded' ? 'Refunded' : 'Cancelled';
+    $requestUnavailableNote = 'This order is already finalized, so no new cancel/refund request can be submitted.';
+}
 
 [$statusLabel, $statusColor, $statusBg] = bv_member_order_detail_status_badge($status);
 [$paymentLabel, $paymentColor, $paymentBg] = bv_member_order_detail_payment_badge($paymentStatus !== '' ? $paymentStatus : 'unpaid');
@@ -1092,11 +1206,12 @@ $pageTitle = $orderCode . ' | Order Detail | Bettavaro';
                 <span class="badge" style="color:#334155;background:#e2e8f0;"><?= bv_member_order_detail_h(strtoupper($orderSource !== '' ? $orderSource : 'shop')); ?></span>
                 <span class="badge" style="color:#0f172a;background:#f8fafc;"><?= bv_member_order_detail_h(bv_member_order_detail_money($orderTotal, $currency)); ?></span>
                 <?php if (!empty($cancelRequest)): ?>
+                 <?php if (!empty($cancelRequest)): ?>
                     <?php
-                    $cancelStatus = strtolower(trim((string) ($cancelRequest['status'] ?? 'requested')));
+                    $cancelStatus = strtolower(trim((string) ($requestMeta['status'] ?? ($cancelRequest['status'] ?? 'requested'))));
                     [$cancelLabel, $cancelColor, $cancelBg] = bv_member_order_detail_status_badge($cancelStatus === 'approved' ? 'processing' : ($cancelStatus === 'requested' ? 'pending' : $cancelStatus));
                     ?>
-                    <span class="badge" style="color:<?= bv_member_order_detail_h($cancelColor); ?>;background:<?= bv_member_order_detail_h($cancelBg); ?>;"><?= bv_member_order_detail_h($existingRequestType === 'refund' ? 'Refund ' : 'Cancel '); ?><?= bv_member_order_detail_h(ucfirst($cancelStatus)); ?></span>
+                    <span class="badge" style="color:<?= bv_member_order_detail_h($cancelColor); ?>;background:<?= bv_member_order_detail_h($cancelBg); ?>;"><?= bv_member_order_detail_h((string) ($requestMeta['label'] ?? ($existingRequestType === 'refund' ? 'Refund Requested' : 'Cancel Requested'))); ?></span>
                 <?php endif; ?>
             </div>
         </section>
@@ -1280,12 +1395,14 @@ if ($shipToDisplay === '') {
                     <div class="panel-body">
                         <?php if (!empty($cancelRequest)): ?>
                             <div class="cancel-box">
-                                <div style="font-size:16px;font-weight:900;margin-bottom:8px;"><?= bv_member_order_detail_h($existingRequestType === 'refund' ? 'Refund request already exists' : 'Cancel request already exists'); ?></div>
+                                <div style="font-size:16px;font-weight:900;margin-bottom:8px;"><?= bv_member_order_detail_h((string) ($requestMeta['label'] ?? ($existingRequestType === 'refund' ? 'Refund Requested' : 'Cancel Requested'))); ?></div>
                                 <div class="note">
-                                    Status: <strong><?= bv_member_order_detail_h((string) ($cancelRequest['status'] ?? 'requested')); ?></strong><br>
+                                    Request type: <strong><?= bv_member_order_detail_h($existingRequestType === 'refund' ? 'Refund' : 'Cancel'); ?></strong><br>
+                                    Status: <strong><?= bv_member_order_detail_h((string) ($requestMeta['status'] ?? ($cancelRequest['status'] ?? 'requested'))); ?></strong><br>
                                     Reason code: <?= bv_member_order_detail_h((string) ($cancelRequest['cancel_reason_code'] ?? '-')); ?><br>
                                     Requested at: <?= bv_member_order_detail_h((string) (($cancelRequest['requested_at'] ?? '') ?: '-')); ?><br>
-                                    Refund status: <?= bv_member_order_detail_h((string) (($cancelRequest['refund_status'] ?? '') ?: '-')); ?>
+                                    Refund status: <?= bv_member_order_detail_h((string) (($cancelRequest['refund_status'] ?? '') ?: '-')); ?><br>
+                                    Amount: <?= bv_member_order_detail_h(isset($cancelRequest['refund_amount']) && is_numeric($cancelRequest['refund_amount']) ? bv_member_order_detail_money((float) $cancelRequest['refund_amount'], $currency) : '-'); ?>
                                 </div>
                             </div>
                         <?php elseif (!$canRequestAction): ?>
